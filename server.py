@@ -6,14 +6,18 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
+import browser
+
 HOST = "0.0.0.0"
-PORT = 8080
+PORT = int(os.environ.get("PORT", "8080"))
+CHROME: browser.Browser | None = None
 SESSIONS: dict[str, dict] = {}
 LOCK = threading.Lock()
 TTL = 30 * 60
@@ -55,7 +59,59 @@ def _new_session(width: int, height: int, dpr: float) -> dict:
         "hover": "",
         "log": "Waiting for input",
         "seen": now,
+        "page": None,
     }
+
+
+TARGET = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+  body { margin: 0; background: #0f172a; color: #e2e8f0; font: 16px Segoe UI, sans-serif; }
+  button { position: absolute; left: 24px; width: 180px; height: 44px; color: #ecfdf5; background: #1e293b; border: 1px solid #86efac; border-radius: 8px; }
+  #swatch { top: 144px; height: 56px; }
+  #count { top: 88px; } #csv { top: 216px; } #xls { top: 272px; }
+  #log { position: absolute; left: 24px; bottom: 28px; }
+</style></head><body>
+  <h1 style="margin:16px 24px;font-size:22px">Server frame</h1>
+  <button id="count">Count 0</button>
+  <button id="swatch">Swatch</button>
+  <button id="csv">CSV</button>
+  <button id="xls">Excel</button>
+  <div id="log">Waiting for input</div>
+  <script>
+    var clicks = 0;
+    document.getElementById("count").onclick = function () {
+      clicks += 1; this.textContent = "Count " + clicks; document.getElementById("log").textContent = "Clicked count";
+    };
+    document.getElementById("csv").onclick = function () { document.body.dataset.download = "csv"; document.getElementById("log").textContent = "Download csv"; };
+    document.getElementById("xls").onclick = function () { document.body.dataset.download = "xls"; document.getElementById("log").textContent = "Download xls"; };
+    document.getElementById("swatch").onmouseenter = function () { this.style.background = "#166534"; };
+  </script>
+</body></html>
+"""
+
+
+def _chrome() -> browser.Browser | None:
+    global CHROME
+    if CHROME is not None:
+        return CHROME
+    if not browser.chrome_available():
+        return None
+    try:
+        CHROME = browser.Browser()
+    except Exception:
+        CHROME = None
+    return CHROME
+
+
+def _open_page(session: dict) -> None:
+    chrome = _chrome()
+    if chrome is None:
+        return
+    try:
+        session["page"] = chrome.new_page(f"http://127.0.0.1:{PORT}/target.html")
+        browser.resize(session["page"], session["width"], session["height"], session["dpr"])
+    except Exception:
+        session["page"] = None
 
 
 def _rows(session: dict) -> list[dict]:
@@ -103,9 +159,31 @@ def _apply(session: dict, event: dict) -> dict | None:
         dpr = float(event.get("dpr") or session["dpr"])
         session["dpr"] = dpr if dpr > 0 else 1
         session["log"] = f"Surface {session['width']}×{session['height']} @ {session['dpr']:g}x"
+        if session.get("page"):
+            browser.resize(session["page"], session["width"], session["height"], session["dpr"])
         return None
     x = float(event.get("x") or 0)
     y = float(event.get("y") or 0)
+    page = session.get("page")
+    if page and kind == "key":
+        browser.press(page, str(event.get("key") or ""))
+        session["log"] = f"Key {event.get('key') or ''}"
+        session["seen"] = time.time()
+        return None
+    if page and kind.startswith("pointer"):
+        browser.pointer(page, kind, x, y)
+        session["log"] = browser.page_text(page, "document.getElementById('log').textContent")
+        if kind == "pointerup":
+            kind_name = browser.page_text(page, "document.body.dataset.download || ''")
+            if kind_name in ("csv", "xls"):
+                browser.page_text(page, "document.body.dataset.download = ''")
+                name = "surface-lab.csv" if kind_name == "csv" else "surface-lab.xls"
+                session["seen"] = time.time()
+                return {"download": kind_name, "filename": name}
+            session["seen"] = time.time()
+            return None
+        session["seen"] = time.time()
+        return None
     target = _hit(session, x, y)
     if kind == "pointermove":
         session["hover"] = target
@@ -236,7 +314,7 @@ SHELL = """<!DOCTYPE html>
       var rect = surface.getBoundingClientRect();
       box = { width: Math.round(rect.width), height: Math.round(rect.height), dpr: window.devicePixelRatio || 1 };
       send({ type: "surface" });
-      frame.src = "/api/session/" + session + "/frame.svg?t=" + Date.now();
+      frame.src = "/api/session/" + session + "/frame?t=" + Date.now();
     }
 
     fetch("/api/session", {
@@ -247,7 +325,7 @@ SHELL = """<!DOCTYPE html>
       session = data.id;
       measure();
       setInterval(function () {
-        frame.src = "/api/session/" + session + "/frame.svg?t=" + Date.now();
+        frame.src = "/api/session/" + session + "/frame?t=" + Date.now();
       }, 250);
     });
 
@@ -296,6 +374,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
+        if path == "/target.html":
+            body = TARGET.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path in ("/", "/shell.html"):
             body = SHELL.encode()
             self.send_response(200)
@@ -305,16 +392,21 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if path.startswith("/api/session/") and path.endswith("/frame.svg"):
+        if path.startswith("/api/session/") and (path.endswith("/frame") or path.endswith("/frame.svg")):
             session_id = path.split("/")[3]
             with LOCK:
                 session = SESSIONS.get(session_id)
             if not session:
                 self.send_error(404)
                 return
-            body = _frame(session).encode()
+            if session.get("page"):
+                body = browser.screenshot(session["page"])
+                mime = "image/png"
+            else:
+                body = _frame(session).encode()
+                mime = "image/svg+xml"
             self.send_response(200)
-            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -347,6 +439,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = self._read()
             session_id = uuid.uuid4().hex
             session = _new_session(int(payload.get("width") or 390), int(payload.get("height") or 700), float(payload.get("dpr") or 1))
+            _open_page(session)
             with LOCK:
                 SESSIONS[session_id] = session
             self._json(200, {"id": session_id})

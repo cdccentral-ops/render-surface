@@ -1,0 +1,163 @@
+"""Drive a local Chrome page. The shell never receives this document."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import socket
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+CHROME = os.environ.get(
+    "CHROME_PATH",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+)
+
+
+class Cdp:
+    def __init__(self, url: str) -> None:
+        host_port, path = url.split("://", 1)[1].split("/", 1)
+        host, port = host_port.split(":")
+        self.sock = socket.create_connection((host, int(port)), timeout=10)
+        key = base64.b64encode(os.urandom(16)).decode()
+        request = (
+            f"GET /{path} HTTP/1.1\r\n"
+            f"Host: {host_port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(request.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            buf += self.sock.recv(4096)
+        self._buf = b""
+        self.seq = 0
+
+    def send(self, method: str, params: dict | None = None, timeout: float = 8) -> dict:
+        self.seq += 1
+        ident = self.seq
+        payload = json.dumps({"id": ident, "method": method, "params": params or {}}).encode()
+        mask = os.urandom(4)
+        header = bytes([0x81, 0x80 | len(payload)]) if len(payload) < 126 else b"\x81\xfe" + len(payload).to_bytes(2, "big")
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(header + mask + masked)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            message = self._read()
+            if message is None:
+                continue
+            data = json.loads(message)
+            if data.get("id") == ident:
+                return data
+        raise TimeoutError(method)
+
+    def _read(self) -> str | None:
+        while len(self._buf) < 2:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("cdp closed")
+            self._buf += chunk
+        length = self._buf[1] & 0x7F
+        offset = 2
+        if length == 126:
+            while len(self._buf) < 4:
+                self._buf += self.sock.recv(4096)
+            length = int.from_bytes(self._buf[2:4], "big")
+            offset = 4
+        elif length == 127:
+            while len(self._buf) < 10:
+                self._buf += self.sock.recv(4096)
+            length = int.from_bytes(self._buf[2:10], "big")
+            offset = 10
+        while len(self._buf) < offset + length:
+            self._buf += self.sock.recv(4096)
+        frame = self._buf[offset : offset + length]
+        self._buf = self._buf[offset + length :]
+        if self._buf and (self._buf[0] & 0x0F) == 0x8:
+            return None
+        return frame.decode()
+
+
+class Browser:
+    def __init__(self) -> None:
+        self.port = 0
+        self.proc: subprocess.Popen | None = None
+        profile = Path(os.environ.get("TEMP", "/tmp")) / f"render-surface-chrome-{os.getpid()}"
+        profile.mkdir(exist_ok=True)
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        self.port = sock.getsockname()[1]
+        sock.close()
+        self.proc = subprocess.Popen(
+            [
+                CHROME,
+                "--headless=new",
+                f"--remote-debugging-port={self.port}",
+                f"--user-data-dir={profile}",
+                "--no-first-run",
+                "--disable-gpu",
+                "--allow-insecure-localhost",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/version", timeout=1).read()
+                return
+            except OSError:
+                time.sleep(0.2)
+        raise RuntimeError("chrome did not open a debugging port")
+
+    def new_page(self, url: str) -> Cdp:
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/json/new?{url}", method="PUT")
+        tab = json.load(urllib.request.urlopen(req, timeout=10))
+        page = Cdp(tab["webSocketDebuggerUrl"])
+        page.send("Page.enable")
+        page.send("Runtime.enable")
+        page.send("Page.navigate", {"url": url})
+        time.sleep(0.4)
+        return page
+
+
+def chrome_available() -> bool:
+    return Path(CHROME).exists()
+
+
+def resize(page: Cdp, width: int, height: int, dpr: float) -> None:
+    page.send(
+        "Emulation.setDeviceMetricsOverride",
+        {"width": width, "height": height, "deviceScaleFactor": dpr, "mobile": False},
+    )
+
+
+def pointer(page: Cdp, kind: str, x: float, y: float) -> None:
+    names = {"pointerdown": "mousePressed", "pointerup": "mouseReleased", "pointermove": "mouseMoved"}
+    if kind not in names:
+        return
+    page.send(
+        "Input.dispatchMouseEvent",
+        {"type": names[kind], "x": x, "y": y, "button": "left", "clickCount": 0 if kind == "pointermove" else 1},
+    )
+
+
+def press(page: Cdp, key: str) -> None:
+    page.send("Input.dispatchKeyEvent", {"type": "keyDown", "text": key, "key": key})
+    page.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": key})
+
+
+def screenshot(page: Cdp) -> bytes:
+    data = page.send("Page.captureScreenshot", {"format": "png"})
+    return base64.b64decode(data["result"]["data"])
+
+
+def page_text(page: Cdp, expression: str) -> str:
+    data = page.send("Runtime.evaluate", {"expression": expression, "returnByValue": True})
+    return str((data.get("result") or {}).get("result", {}).get("value") or "")
