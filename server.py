@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Control-surface lab. The public document is the shell. The frame is drawn here."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+HOST = "0.0.0.0"
+PORT = 8080
+SESSIONS: dict[str, dict] = {}
+LOCK = threading.Lock()
+TTL = 30 * 60
+
+
+def _esc(text: str) -> str:
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def _widgets(width: int, height: int) -> list[dict]:
+    pad = 24
+    return [
+        {"id": "count", "label": "Count", "x": pad, "y": 88, "w": min(180, width - pad * 2), "h": 44},
+        {"id": "swatch", "label": "Swatch", "x": pad, "y": 144, "w": min(180, width - pad * 2), "h": 56},
+        {"id": "csv", "label": "CSV", "x": pad, "y": 216, "w": min(180, width - pad * 2), "h": 44},
+        {"id": "xls", "label": "Excel", "x": pad, "y": 272, "w": min(180, width - pad * 2), "h": 44},
+    ]
+
+
+def _hit(session: dict, x: float, y: float) -> str:
+    for widget in reversed(_widgets(session["width"], session["height"])):
+        if widget["x"] <= x <= widget["x"] + widget["w"] and widget["y"] <= y <= widget["y"] + widget["h"]:
+            return widget["id"]
+    return ""
+
+
+def _new_session(width: int, height: int, dpr: float) -> dict:
+    now = time.time()
+    return {
+        "width": max(200, min(width, 1600)),
+        "height": max(200, min(height, 2000)),
+        "dpr": dpr if dpr > 0 else 1,
+        "count": 0,
+        "hover": "",
+        "log": "Waiting for input",
+        "seen": now,
+    }
+
+
+def _rows(session: dict) -> list[dict]:
+    return [
+        {"show": "Sample One", "romaji": "Sanpuru", "type": "TV", "anilist_score": 86, "max_players": 2, "clicks": session["count"]},
+        {"show": "Sample Two", "romaji": "Sanpuru Tsu", "type": "MOVIE", "anilist_score": 74, "max_players": 4, "clicks": session["count"]},
+    ]
+
+
+def _csv(session: dict) -> bytes:
+    rows = _rows(session)
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=list(rows[0]), lineterminator="\r\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return ("\ufeff" + buffer.getvalue()).encode("utf-8")
+
+
+def _xls(session: dict) -> bytes:
+    rows = _rows(session)
+    keys = list(rows[0])
+
+    def xml(value: object) -> str:
+        return _esc("" if value is None else str(value))
+
+    body = "<Row>" + "".join(f'<Cell><Data ss:Type="String">{xml(key)}</Data></Cell>' for key in keys) + "</Row>"
+    for row in rows:
+        body += "<Row>" + "".join(
+            f'<Cell><Data ss:Type="{"Number" if isinstance(row[key], int) else "String"}">{xml(row[key])}</Data></Cell>'
+            for key in keys
+        ) + "</Row>"
+    return (
+        '<?xml version="1.0"?>'
+        '<?mso-application progid="Excel.Sheet"?>'
+        '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">'
+        f"<Worksheet ss:Name=\"Surface\"><Table>{body}</Table></Worksheet></Workbook>"
+    ).encode("utf-8")
+
+
+def _apply(session: dict, event: dict) -> dict | None:
+    kind = event.get("type") or ""
+    if kind == "surface":
+        session["width"] = max(200, min(int(event.get("width") or session["width"]), 1600))
+        session["height"] = max(200, min(int(event.get("height") or session["height"]), 2000))
+        dpr = float(event.get("dpr") or session["dpr"])
+        session["dpr"] = dpr if dpr > 0 else 1
+        session["log"] = f"Surface {session['width']}×{session['height']} @ {session['dpr']:g}x"
+        return None
+    x = float(event.get("x") or 0)
+    y = float(event.get("y") or 0)
+    target = _hit(session, x, y)
+    if kind == "pointermove":
+        session["hover"] = target
+        session["log"] = f"Move {int(x)},{int(y)} {target or 'page'}"
+    elif kind == "pointerdown":
+        if target == "count":
+            session["count"] += 1
+        session["log"] = f"Down {int(x)},{int(y)} {target or 'page'}"
+    elif kind == "pointerup":
+        session["log"] = f"Up {int(x)},{int(y)} {target or 'page'}"
+        session["seen"] = time.time()
+        if target in ("csv", "xls"):
+            session["log"] = f"Download {target}"
+            name = "surface-lab.csv" if target == "csv" else "surface-lab.xls"
+            return {"download": target, "filename": name}
+        return None
+    elif kind == "wheel":
+        session["log"] = f"Wheel {int(event.get('deltaY') or 0)} at {int(x)},{int(y)}"
+    elif kind == "key":
+        session["log"] = f"Key {event.get('key') or ''}"
+    else:
+        session["log"] = kind or "ignored"
+    session["seen"] = time.time()
+    return None
+
+
+def _frame(session: dict) -> str:
+    width = session["width"]
+    height = session["height"]
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect width="100%" height="100%" fill="#0f172a"/>',
+        f'<text x="24" y="42" fill="#e2e8f0" font-family="Segoe UI, sans-serif" font-size="22">Server frame</text>',
+        f'<text x="24" y="68" fill="#94a3b8" font-family="Segoe UI, sans-serif" font-size="14">Count {session["count"]}</text>',
+    ]
+    for widget in _widgets(width, height):
+        hot = session["hover"] == widget["id"]
+        fill = "#166534" if hot else "#1e293b"
+        parts.append(
+            f'<rect x="{widget["x"]}" y="{widget["y"]}" width="{widget["w"]}" height="{widget["h"]}" rx="8" fill="{fill}" stroke="#86efac"/>'
+        )
+        parts.append(
+            f'<text x="{widget["x"] + 16}" y="{widget["y"] + 30}" fill="#ecfdf5" font-family="Segoe UI, sans-serif" font-size="16">{_esc(widget["label"])}</text>'
+        )
+    parts.append(
+        f'<text x="24" y="{height - 28}" fill="#cbd5e1" font-family="Segoe UI, sans-serif" font-size="14">{_esc(session["log"])}</text>'
+    )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+SHELL = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Surface lab</title>
+  <style>
+    body { margin: 0; background: #111; color: #e5e7eb; font: 14px/1.4 Segoe UI, sans-serif; }
+    main { min-height: 100vh; display: grid; place-items: center; }
+    .device { width: min(390px, calc(100vw - 24px)); height: min(780px, calc(100vh - 24px)); background: #222; border-radius: 28px; padding: 14px; box-sizing: border-box; }
+    .surface { position: relative; width: 100%; height: 100%; background: #000; border-radius: 18px; overflow: hidden; touch-action: none; }
+    .surface img { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; user-select: none; }
+    .pad { position: absolute; inset: 0; }
+    p { margin: 8px 16px 16px; color: #9ca3af; }
+  </style>
+</head>
+<body>
+  <p>Control surface only. The frame is drawn on the server.</p>
+  <main>
+    <div class="device">
+      <div class="surface" id="surface">
+        <img id="frame" alt="">
+        <div class="pad" id="pad"></div>
+      </div>
+    </div>
+  </main>
+  <script>
+    var surface = document.getElementById("surface");
+    var frame = document.getElementById("frame");
+    var pad = document.getElementById("pad");
+    var session = "";
+    var box = { width: 390, height: 700, dpr: window.devicePixelRatio || 1 };
+
+    function pictureRect() {
+      var bounds = frame.getBoundingClientRect();
+      var scale = Math.min(bounds.width / box.width, bounds.height / box.height);
+      var width = box.width * scale;
+      var height = box.height * scale;
+      return {
+        left: bounds.left + (bounds.width - width) / 2,
+        top: bounds.top + (bounds.height - height) / 2,
+        width: width,
+        height: height
+      };
+    }
+
+    function remotePoint(event) {
+      var rect = pictureRect();
+      var point = event.touches ? event.touches[0] : event;
+      var x = (point.clientX - rect.left) * (box.width / rect.width);
+      var y = (point.clientY - rect.top) * (box.height / rect.height);
+      return { x: Math.round(x), y: Math.round(y) };
+    }
+
+    function send(body) {
+      if (!session) return;
+      fetch("/api/session/" + session + "/input", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(Object.assign({ width: box.width, height: box.height, dpr: box.dpr }, body))
+      }).then(function (response) { return response.json(); }).then(function (data) {
+        if (!data || !data.download) return;
+        fetch("/api/session/" + session + "/export." + data.download).then(function (file) {
+          return file.blob();
+        }).then(function (blob) {
+          var url = URL.createObjectURL(blob);
+          var link = document.createElement("a");
+          link.href = url;
+          link.download = data.filename || "surface-lab.csv";
+          link.click();
+          URL.revokeObjectURL(url);
+        });
+      });
+    }
+
+    function measure() {
+      var rect = surface.getBoundingClientRect();
+      box = { width: Math.round(rect.width), height: Math.round(rect.height), dpr: window.devicePixelRatio || 1 };
+      send({ type: "surface" });
+      frame.src = "/api/session/" + session + "/frame.svg?t=" + Date.now();
+    }
+
+    fetch("/api/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(box)
+    }).then(function (response) { return response.json(); }).then(function (data) {
+      session = data.id;
+      measure();
+      setInterval(function () {
+        frame.src = "/api/session/" + session + "/frame.svg?t=" + Date.now();
+      }, 250);
+    });
+
+    ["pointerdown", "pointermove", "pointerup"].forEach(function (type) {
+      pad.addEventListener(type, function (event) {
+        var point = remotePoint(event);
+        send({ type: type, x: point.x, y: point.y, button: event.button });
+      });
+    });
+    pad.addEventListener("wheel", function (event) {
+      var point = remotePoint(event);
+      send({ type: "wheel", x: point.x, y: point.y, deltaY: event.deltaY });
+      event.preventDefault();
+    }, { passive: false });
+    window.addEventListener("keydown", function (event) {
+      send({ type: "key", key: event.key });
+    });
+    window.addEventListener("resize", measure);
+  </script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args) -> None:
+        return
+
+    def _json(self, code: int, payload: dict) -> None:
+        body = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        try:
+            return json.loads(self.rfile.read(length).decode())
+        except json.JSONDecodeError:
+            return {}
+
+    def do_GET(self) -> None:
+        path = urlparse(self.path).path
+        if path in ("/", "/shell.html"):
+            body = SHELL.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path.startswith("/api/session/") and path.endswith("/frame.svg"):
+            session_id = path.split("/")[3]
+            with LOCK:
+                session = SESSIONS.get(session_id)
+            if not session:
+                self.send_error(404)
+                return
+            body = _frame(session).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path.startswith("/api/session/") and (path.endswith("/export.csv") or path.endswith("/export.xls")):
+            session_id = path.split("/")[3]
+            with LOCK:
+                session = SESSIONS.get(session_id)
+            if not session:
+                self.send_error(404)
+                return
+            excel = path.endswith("/export.xls")
+            body = _xls(session) if excel else _csv(session)
+            name = "surface-lab.xls" if excel else "surface-lab.csv"
+            mime = "application/vnd.ms-excel" if excel else "text/csv; charset=utf-8"
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_error(404)
+
+    def do_POST(self) -> None:
+        path = urlparse(self.path).path
+        if path == "/api/session":
+            payload = self._read()
+            session_id = uuid.uuid4().hex
+            session = _new_session(int(payload.get("width") or 390), int(payload.get("height") or 700), float(payload.get("dpr") or 1))
+            with LOCK:
+                SESSIONS[session_id] = session
+            self._json(200, {"id": session_id})
+            return
+        if path.startswith("/api/session/") and path.endswith("/input"):
+            session_id = path.split("/")[3]
+            with LOCK:
+                session = SESSIONS.get(session_id)
+                if not session:
+                    self._json(404, {"error": "no session"})
+                    return
+                command = _apply(session, self._read()) or {}
+            self._json(200, {"ok": True, **command})
+            return
+        self.send_error(404)
+
+
+def main() -> None:
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
