@@ -25,16 +25,25 @@ LOCK = threading.Lock()
 IDLE_SECONDS = 60
 
 
+def _drop(sid: str) -> None:
+    session = SESSIONS.pop(sid, None)
+    if not session:
+        return
+    page = session.get("page")
+    chrome = _chrome()
+    if page is not None and chrome is not None:
+        chrome.close_page(page)
+
+
 def _reap() -> None:
-    """Drop sessions that stopped asking for frames. The cap is four tabs."""
+    """Drop idle tabs, then the oldest tab, so a refresh can open a new one."""
     now = time.time()
     stale = [sid for sid, session in SESSIONS.items() if now - session["seen"] > IDLE_SECONDS]
     for sid in stale:
-        session = SESSIONS.pop(sid)
-        page = session.get("page")
-        chrome = _chrome()
-        if page is not None and chrome is not None:
-            chrome.close_page(page)
+        _drop(sid)
+    while len(SESSIONS) >= MAX_SESSIONS:
+        oldest = min(SESSIONS, key=lambda sid: SESSIONS[sid]["seen"])
+        _drop(oldest)
 
 
 def _esc(text: str) -> str:
@@ -540,14 +549,12 @@ class Handler(BaseHTTPRequestHandler):
             payload = self._read()
             with LOCK:
                 _reap()
-                if len(SESSIONS) >= MAX_SESSIONS:
-                    self._json(503, {"error": "busy"})
-                    return
             session_id = uuid.uuid4().hex
             session = _new_session(int(payload.get("width") or 390), int(payload.get("height") or 700), float(payload.get("dpr") or 1))
             session["path"] = _safe_path(str(payload.get("path") or "/"))
             _open_page(session)
             with LOCK:
+                _reap()
                 SESSIONS[session_id] = session
             self._json(200, {"id": session_id})
             return
