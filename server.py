@@ -22,7 +22,19 @@ MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "4"))
 CHROME: browser.Browser | None = None
 SESSIONS: dict[str, dict] = {}
 LOCK = threading.Lock()
-TTL = 30 * 60
+IDLE_SECONDS = 60
+
+
+def _reap() -> None:
+    """Drop sessions that stopped asking for frames. The cap is four tabs."""
+    now = time.time()
+    stale = [sid for sid, session in SESSIONS.items() if now - session["seen"] > IDLE_SECONDS]
+    for sid in stale:
+        session = SESSIONS.pop(sid)
+        page = session.get("page")
+        chrome = _chrome()
+        if page is not None and chrome is not None:
+            chrome.close_page(page)
 
 
 def _esc(text: str) -> str:
@@ -279,7 +291,7 @@ SHELL = """<!DOCTYPE html>
     .surface { position: relative; width: 100%; height: 100%; background: #000; border-radius: 18px; overflow: hidden; touch-action: none; }
     .surface img { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; user-select: none; }
     .pad { position: absolute; inset: 0; }
-    p { margin: 8px 16px 16px; color: #9ca3af; }
+    #status { position: absolute; left: 16px; top: 16px; z-index: 2; color: #d1d5db; }
   </style>
 </head>
 <body>
@@ -287,6 +299,7 @@ SHELL = """<!DOCTYPE html>
     <div class="device">
       <div class="surface" id="surface">
         <img id="frame" alt="">
+        <p id="status"></p>
         <div class="pad" id="pad"></div>
       </div>
     </div>
@@ -352,6 +365,10 @@ SHELL = """<!DOCTYPE html>
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(Object.assign({ path: location.pathname + location.search }, box))
     }).then(function (response) { return response.json(); }).then(function (data) {
+      if (!data.id) {
+        document.getElementById("status").textContent = "This page is full. Refresh in a moment.";
+        return;
+      }
       session = data.id;
       measure();
       setInterval(function () {
@@ -362,7 +379,9 @@ SHELL = """<!DOCTYPE html>
       }, 1000);
       setInterval(function () {
         frame.src = "/api/session/" + session + "/frame?t=" + Date.now();
-      }, 250);
+      }, 700);
+    }).catch(function () {
+      document.getElementById("status").textContent = "The page did not start. Refresh.";
     });
 
     ["pointerdown", "pointermove", "pointerup"].forEach(function (type) {
@@ -444,6 +463,7 @@ class Handler(BaseHTTPRequestHandler):
             if not session:
                 self.send_error(404)
                 return
+            session["seen"] = time.time()
             if session.get("page"):
                 body = browser.screenshot(session["page"])
                 mime = "image/png"
@@ -483,6 +503,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/session":
             payload = self._read()
             with LOCK:
+                _reap()
                 if len(SESSIONS) >= MAX_SESSIONS:
                     self._json(503, {"error": "busy"})
                     return

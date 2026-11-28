@@ -7,9 +7,12 @@ import json
 import os
 import socket
 import subprocess
+import threading
 import time
 import urllib.request
 from pathlib import Path
+
+CDP_LOCK = threading.Lock()
 
 CHROME = os.environ.get(
     "CHROME_PATH",
@@ -125,14 +128,29 @@ class Browser:
         raise RuntimeError("chrome did not open a debugging port")
 
     def new_page(self, url: str) -> Cdp:
-        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/json/new?{url}", method="PUT")
-        tab = json.load(urllib.request.urlopen(req, timeout=10))
-        page = Cdp(tab["webSocketDebuggerUrl"])
-        page.send("Page.enable")
-        page.send("Runtime.enable")
-        page.send("Page.navigate", {"url": url})
-        time.sleep(0.4)
-        return page
+        with CDP_LOCK:
+            req = urllib.request.Request(f"http://127.0.0.1:{self.port}/json/new?{url}", method="PUT")
+            tab = json.load(urllib.request.urlopen(req, timeout=10))
+            page = Cdp(tab["webSocketDebuggerUrl"])
+            page.target_id = tab.get("id", "")
+            page.debug_port = self.port
+            page.send("Page.enable")
+            page.send("Runtime.enable")
+            page.send("Page.navigate", {"url": url})
+            time.sleep(0.4)
+            return page
+
+    def close_page(self, page: Cdp) -> None:
+        target = getattr(page, "target_id", "")
+        if not target:
+            return
+        with CDP_LOCK:
+            try:
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{self.port}/json/close/{target}", timeout=3
+                ).read()
+            except OSError:
+                return
 
 
 def chrome_available() -> bool:
@@ -140,6 +158,11 @@ def chrome_available() -> bool:
 
 
 def resize(page: Cdp, width: int, height: int, dpr: float) -> None:
+    with CDP_LOCK:
+        _resize(page, width, height, dpr)
+
+
+def _resize(page: Cdp, width: int, height: int, dpr: float) -> None:
     page.send(
         "Emulation.setDeviceMetricsOverride",
         {"width": width, "height": height, "deviceScaleFactor": dpr, "mobile": False},
@@ -150,27 +173,32 @@ def pointer(page: Cdp, kind: str, x: float, y: float) -> None:
     names = {"pointerdown": "mousePressed", "pointerup": "mouseReleased", "pointermove": "mouseMoved"}
     if kind not in names:
         return
-    page.send(
+    with CDP_LOCK:
+        page.send(
         "Input.dispatchMouseEvent",
         {"type": names[kind], "x": x, "y": y, "button": "left", "clickCount": 0 if kind == "pointermove" else 1},
     )
 
 
 def press(page: Cdp, key: str) -> None:
-    page.send("Input.dispatchKeyEvent", {"type": "keyDown", "text": key, "key": key})
-    page.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": key})
+    with CDP_LOCK:
+        page.send("Input.dispatchKeyEvent", {"type": "keyDown", "text": key, "key": key})
+        page.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": key})
 
 
 def screenshot(page: Cdp) -> bytes:
-    data = page.send("Page.captureScreenshot", {"format": "png"})
+    with CDP_LOCK:
+        data = page.send("Page.captureScreenshot", {"format": "png"})
     return base64.b64decode(data["result"]["data"])
 
 
 def current_url(page: Cdp) -> str:
-    data = page.send("Runtime.evaluate", {"expression": "location.href", "returnByValue": True})
+    with CDP_LOCK:
+        data = page.send("Runtime.evaluate", {"expression": "location.href", "returnByValue": True})
     return str((data.get("result") or {}).get("result", {}).get("value") or "")
 
 
 def page_text(page: Cdp, expression: str) -> str:
-    data = page.send("Runtime.evaluate", {"expression": expression, "returnByValue": True})
+    with CDP_LOCK:
+        data = page.send("Runtime.evaluate", {"expression": expression, "returnByValue": True})
     return str((data.get("result") or {}).get("result", {}).get("value") or "")
