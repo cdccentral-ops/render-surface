@@ -10,6 +10,9 @@ import os
 import threading
 import time
 import uuid
+import urllib.error
+import urllib.request
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -19,9 +22,13 @@ HOST = "0.0.0.0"
 PORT = int(os.environ.get("PORT", "8080"))
 TARGET_ORIGIN = os.environ.get("TARGET_ORIGIN", "").rstrip("/")
 MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "4"))
-# session: one Chromium tab per visit. shared: one picture per page until input.
+# session: one Chromium tab per visit. shared: one picture until input.
+# markup: sanitized HTML, no Chromium. List files and scripts are not returned.
 MODE = os.environ.get("SURFACE_MODE", "session")
 SHARED_SECONDS = float(os.environ.get("SHARED_FRAME_SECONDS", "2"))
+MARKUP_SECONDS = float(os.environ.get("MARKUP_SECONDS", "5"))
+ASSETS = {".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".woff", ".woff2"}
+MARKUP_CACHE: dict[str, tuple[float, bytes]] = {}
 CHROME: browser.Browser | None = None
 SESSIONS: dict[str, dict] = {}
 LOCK = threading.Lock()
@@ -33,6 +40,91 @@ IDLE_SECONDS = 60
 
 def log(message: str) -> None:
     print(message, flush=True)
+
+
+def _ext(path: str) -> str:
+    name = path.rsplit("/", 1)[-1]
+    if "." not in name:
+        return ""
+    return "." + name.rsplit(".", 1)[-1].lower()
+
+
+def _private_ref(value: str) -> bool:
+    lower = value.lower().split("?", 1)[0].split("#", 1)[0]
+    return (
+        lower.endswith((".json", ".js", ".mjs"))
+        or "/api/" in lower
+        or lower.startswith("javascript:")
+    )
+
+
+def _attr(value: str) -> str:
+    return value.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+
+
+class _Strip(HTMLParser):
+    """Drop scripts and any link that would fetch the catalog."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.out: list[str] = []
+        self.skip = False
+
+    def handle_decl(self, decl: str) -> None:
+        self.out.append(f"<!{decl}>")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in {"script", "iframe"}:
+            self.skip = True
+            return
+        kept = []
+        for key, value in attrs:
+            if key.lower().startswith("on"):
+                continue
+            if value and key.lower() in {"href", "src", "action"} and _private_ref(value):
+                continue
+            kept.append((key, value))
+        rendered = "".join(
+            f" {key}" if value is None else f' {key}="{_attr(value)}"' for key, value in kept
+        )
+        self.out.append(f"<{tag}{rendered}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in {"script", "iframe"}:
+            self.skip = False
+            return
+        self.out.append(f"</{tag}>")
+
+    def handle_data(self, data: str) -> None:
+        if not self.skip:
+            self.out.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        if not self.skip:
+            self.out.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if not self.skip:
+            self.out.append(f"&#{name};")
+
+
+def _origin_get(path: str) -> tuple[bytes, str]:
+    with urllib.request.urlopen(TARGET_ORIGIN + path, timeout=10) as response:
+        ctype = response.headers.get("Content-Type", "application/octet-stream")
+        return response.read(), ctype.split(";", 1)[0]
+
+
+def _markup(path: str) -> bytes:
+    now = time.time()
+    cached = MARKUP_CACHE.get(path)
+    if cached and now - cached[0] < MARKUP_SECONDS:
+        return cached[1]
+    raw, _ctype = _origin_get(path)
+    parser = _Strip()
+    parser.feed(raw.decode("utf-8", errors="replace"))
+    body = "".join(parser.out).encode("utf-8")
+    MARKUP_CACHE[path] = (time.time(), body)
+    return body
 
 
 def _drop(sid: str) -> None:
@@ -527,8 +619,30 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return {}
 
+    def _bytes(self, code: int, ctype: str, body: bytes) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self) -> None:
         path = urlparse(self.path).path
+        if MODE == "markup" and TARGET_ORIGIN and not path.startswith("/api/session"):
+            if path.startswith("/api/") or _ext(path) in {".json", ".js", ".mjs"}:
+                self.send_error(404)
+                return
+            try:
+                if _ext(path) in ASSETS:
+                    body, ctype = _origin_get(path)
+                    self._bytes(200, ctype, body)
+                    return
+                self._bytes(200, "text/html; charset=utf-8", _markup(path))
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                log(f"markup failed path={path} {exc}")
+                self.send_error(502)
+            return
         if path == "/target.html":
             body = TARGET.encode()
             self.send_response(200)

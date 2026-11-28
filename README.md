@@ -14,8 +14,9 @@ The container user has no home directory. `HOME`, `XDG_CONFIG_HOME`, and `XDG_CA
 |------|----------|
 | `session` | Default. Each visit gets a private tab immediately. This is what godunder.com runs. |
 | `shared` | Idle visits reuse one JPEG of that page for `SHARED_FRAME_SECONDS` (default 2). A private tab opens on the first click, wheel, or key. |
+| `markup` | No Chromium. The origin HTML is returned with scripts, frames, and catalog links removed. CSS and images pass through. `.json`, `.js`, and `/api/` answer 404. Pages are cached for `MARKUP_SECONDS` (default 5). The visible words are in the HTML. |
 
-Plain HTML, with no Chromium, is the origin site itself. This process is only the picture layer.
+`markup` is the fast mode. Lists that the page fills with a script, such as Animation and Co-op, render without those rows.
 
 Local lab, without the live site:
 
