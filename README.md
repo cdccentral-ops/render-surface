@@ -1,10 +1,14 @@
 # render-surface
 
-Private lab for a control-surface shell. The browser receives the shell. The server draws the frame and handles pointer, keyboard, and file download.
+Private control-surface shell. The visitor gets the shell. Chromium on the server opens the real page. The shell shows JPEG frames and sends pointer, wheel, and keyboard events.
 
-Not published. On this machine, `python server.py` uses the installed Chrome. The shell still receives only the picture and the input layer. The page Chrome draws is `/target.html`. Docker has no Chrome, so that image keeps the drawn frame.
+godunder.com uses this repo. The wiring and the operator note are in the `general` repo: `applications/public-sites` and `.grok/notes/render-surface.md`. This repo stays private.
 
-Run it on localhost:
+`TARGET_ORIGIN` is the real site, including the port. For the live stack that is `http://godunder-origin:8080`. Without it, the process serves the local lab page.
+
+The container user has no home directory. `HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME` must be `/tmp`, or Chromium aborts. Non-root Chromium in this container needs `CHROME_NO_SANDBOX=1`. One browser process is shared. A new session replaces the oldest of `MAX_SESSIONS` tabs. Startup and session lines go to stdout. A failed start includes the Chromium log tail.
+
+Local lab, without the live site:
 
 ```bash
 docker compose up --build
