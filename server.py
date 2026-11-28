@@ -22,7 +22,12 @@ MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "4"))
 CHROME: browser.Browser | None = None
 SESSIONS: dict[str, dict] = {}
 LOCK = threading.Lock()
+START = threading.Lock()
 IDLE_SECONDS = 60
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
 
 
 def _drop(sid: str) -> None:
@@ -117,14 +122,18 @@ def _chrome() -> browser.Browser | None:
     global CHROME
     if CHROME is not None:
         return CHROME
-    if not browser.chrome_available():
-        return None
-    try:
-        CHROME = browser.Browser()
-    except Exception as exc:
-        print(f"chrome start failed: {exc}", flush=True)
-        CHROME = None
-    return CHROME
+    with START:
+        if CHROME is not None:
+            return CHROME
+        if not browser.chrome_available():
+            log(f"chrome missing at {browser.CHROME}")
+            return None
+        try:
+            CHROME = browser.Browser()
+        except Exception as exc:
+            log(f"chrome start failed: {exc}")
+            CHROME = None
+        return CHROME
 
 
 def _safe_path(value: str) -> str:
@@ -226,6 +235,7 @@ def _apply(session: dict, event: dict) -> dict | None:
             session["seen"] = time.time()
             if kind == "pointerup":
                 session["path"] = _public_path(session)
+                log(f"click -> {session['path']}")
                 return {"path": session["path"]}
             return None
         session["log"] = browser.page_text(page, "document.getElementById('log').textContent")
@@ -414,6 +424,10 @@ SHELL = """<!DOCTYPE html>
         document.getElementById("status").textContent = "This page is full. Refresh in a moment.";
         return;
       }
+      if (!data.ready) {
+        document.getElementById("status").textContent = "The picture browser did not start. Refresh.";
+        return;
+      }
       session = data.id;
       measure();
       setInterval(paint, 800);
@@ -556,7 +570,8 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 _reap()
                 SESSIONS[session_id] = session
-            self._json(200, {"id": session_id})
+            log(f"session {session_id} path={session['path']} page={'yes' if session.get('page') else 'no'}")
+            self._json(200, {"id": session_id, "ready": bool(session.get("page"))})
             return
         if path.startswith("/api/session/") and path.endswith("/input"):
             session_id = path.split("/")[3]

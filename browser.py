@@ -95,12 +95,14 @@ class Browser:
         os.environ.setdefault("HOME", home)
         os.environ.setdefault("XDG_CONFIG_HOME", home)
         os.environ.setdefault("XDG_CACHE_HOME", home)
-        profile = Path(home) / f"render-surface-chrome-{os.getpid()}"
-        profile.mkdir(exist_ok=True)
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         self.port = sock.getsockname()[1]
         sock.close()
+        profile = Path(home) / f"render-surface-chrome-{os.getpid()}-{self.port}"
+        profile.mkdir(exist_ok=True)
+        self.err_path = Path(home) / f"chrome-{self.port}.log"
+        self.err_file = open(self.err_path, "ab")
         self.proc = subprocess.Popen(
             [
                 CHROME,
@@ -116,16 +118,42 @@ class Browser:
             + (["--no-sandbox", "--disable-setuid-sandbox"] if os.environ.get("CHROME_NO_SANDBOX") == "1" else [])
             + ["about:blank"],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=self.err_file,
         )
-        deadline = time.time() + 15
+        deadline = time.time() + 20
         while time.time() < deadline:
+            if self.proc.poll() is not None:
+                break
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/version", timeout=1).read()
+                print(f"chrome ready port={self.port}", flush=True)
                 return
             except OSError:
                 time.sleep(0.2)
-        raise RuntimeError("chrome did not open a debugging port")
+        detail = self.err_tail()
+        self.stop()
+        raise RuntimeError(f"chrome did not open a debugging port\n{detail}")
+
+    def err_tail(self) -> str:
+        try:
+            self.err_file.flush()
+            text = self.err_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        lines = [line for line in text.splitlines() if line.strip()]
+        return "\n".join(lines[-12:])
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        try:
+            self.err_file.close()
+        except OSError:
+            return
 
     def new_page(self, url: str) -> Cdp:
         with CDP_LOCK:
