@@ -101,9 +101,12 @@ class Browser:
                 f"--user-data-dir={profile}",
                 "--no-first-run",
                 "--disable-gpu",
+                "--disable-dev-shm-usage",
                 "--allow-insecure-localhost",
-                "about:blank",
-            ],
+                "--remote-allow-origins=*",
+            ]
+            + (["--no-sandbox", "--disable-setuid-sandbox"] if os.environ.get("CHROME_NO_SANDBOX") == "1" else [])
+            + ["about:blank"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -156,6 +159,11 @@ def press(page: Cdp, key: str) -> None:
 def screenshot(page: Cdp) -> bytes:
     data = page.send("Page.captureScreenshot", {"format": "png"})
     return base64.b64decode(data["result"]["data"])
+
+
+def current_url(page: Cdp) -> str:
+    data = page.send("Runtime.evaluate", {"expression": "location.href", "returnByValue": True})
+    return str((data.get("result") or {}).get("result", {}).get("value") or "")
 
 
 def page_text(page: Cdp, expression: str) -> str:

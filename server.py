@@ -17,6 +17,8 @@ import browser
 
 HOST = "0.0.0.0"
 PORT = int(os.environ.get("PORT", "8080"))
+TARGET_ORIGIN = os.environ.get("TARGET_ORIGIN", "").rstrip("/")
+MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "4"))
 CHROME: browser.Browser | None = None
 SESSIONS: dict[str, dict] = {}
 LOCK = threading.Lock()
@@ -103,15 +105,35 @@ def _chrome() -> browser.Browser | None:
     return CHROME
 
 
+def _safe_path(value: str) -> str:
+    path = value if value.startswith("/") and not value.startswith("//") else "/"
+    if "\\" in path or "://" in path:
+        return "/"
+    return path[:2000]
+
+
 def _open_page(session: dict) -> None:
     chrome = _chrome()
     if chrome is None:
         return
     try:
-        session["page"] = chrome.new_page(f"http://127.0.0.1:{PORT}/target.html")
+        if TARGET_ORIGIN:
+            url = TARGET_ORIGIN + session.get("path", "/")
+        else:
+            url = f"http://127.0.0.1:{PORT}/target.html"
+        session["page"] = chrome.new_page(url)
         browser.resize(session["page"], session["width"], session["height"], session["dpr"])
     except Exception:
         session["page"] = None
+
+
+def _public_path(session: dict) -> str:
+    if not session.get("page"):
+        return session.get("path") or "/"
+    href = browser.current_url(session["page"])
+    if TARGET_ORIGIN and href.startswith(TARGET_ORIGIN):
+        return href[len(TARGET_ORIGIN) :] or "/"
+    return session.get("path") or "/"
 
 
 def _rows(session: dict) -> list[dict]:
@@ -170,8 +192,15 @@ def _apply(session: dict, event: dict) -> dict | None:
         session["log"] = f"Key {event.get('key') or ''}"
         session["seen"] = time.time()
         return None
+    if page and kind == "wheel":
+        browser.pointer(page, "pointermove", x, y)
+        session["seen"] = time.time()
+        return None
     if page and kind.startswith("pointer"):
         browser.pointer(page, kind, x, y)
+        if TARGET_ORIGIN:
+            session["seen"] = time.time()
+            return None
         session["log"] = browser.page_text(page, "document.getElementById('log').textContent")
         if kind == "pointerup":
             kind_name = browser.page_text(page, "document.body.dataset.download || ''")
@@ -243,8 +272,8 @@ SHELL = """<!DOCTYPE html>
   <title>Surface lab</title>
   <style>
     body { margin: 0; background: #111; color: #e5e7eb; font: 14px/1.4 Segoe UI, sans-serif; }
-    main { min-height: 100vh; display: grid; place-items: center; }
-    .device { width: min(390px, calc(100vw - 24px)); height: min(780px, calc(100vh - 24px)); background: #222; border-radius: 28px; padding: 14px; box-sizing: border-box; }
+    main { height: 100vh; }
+    .device { width: 100vw; height: 100vh; background: #111; box-sizing: border-box; }
     .surface { position: relative; width: 100%; height: 100%; background: #000; border-radius: 18px; overflow: hidden; touch-action: none; }
     .surface img { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; user-select: none; }
     .pad { position: absolute; inset: 0; }
@@ -252,7 +281,6 @@ SHELL = """<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <p>Control surface only. The frame is drawn on the server.</p>
   <main>
     <div class="device">
       <div class="surface" id="surface">
@@ -320,10 +348,16 @@ SHELL = """<!DOCTYPE html>
     fetch("/api/session", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(box)
+      body: JSON.stringify(Object.assign({ path: location.pathname + location.search }, box))
     }).then(function (response) { return response.json(); }).then(function (data) {
       session = data.id;
       measure();
+      setInterval(function () {
+        fetch("/api/session/" + session + "/url").then(function (response) { return response.json(); }).then(function (data) {
+          var here = location.pathname + location.search;
+          if (data.path && data.path !== here) history.replaceState(null, "", data.path);
+        });
+      }, 1000);
       setInterval(function () {
         frame.src = "/api/session/" + session + "/frame?t=" + Date.now();
       }, 250);
@@ -383,7 +417,16 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if path in ("/", "/shell.html"):
+        if path.startswith("/api/session/") and path.endswith("/url"):
+            session_id = path.split("/")[3]
+            with LOCK:
+                session = SESSIONS.get(session_id)
+            if not session:
+                self._json(404, {"error": "no session"})
+                return
+            self._json(200, {"path": _public_path(session)})
+            return
+        if not path.startswith("/api/") and (path in ("/", "/shell.html") or TARGET_ORIGIN):
             body = SHELL.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -437,8 +480,13 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/session":
             payload = self._read()
+            with LOCK:
+                if len(SESSIONS) >= MAX_SESSIONS:
+                    self._json(503, {"error": "busy"})
+                    return
             session_id = uuid.uuid4().hex
             session = _new_session(int(payload.get("width") or 390), int(payload.get("height") or 700), float(payload.get("dpr") or 1))
+            session["path"] = _safe_path(str(payload.get("path") or "/"))
             _open_page(session)
             with LOCK:
                 SESSIONS[session_id] = session
