@@ -237,8 +237,16 @@ def press(page: Cdp, key: str) -> None:
 
 def screenshot(page: Cdp) -> bytes:
     with CDP_LOCK:
-        data = page.send("Page.captureScreenshot", {"format": "png"})
-    return base64.b64decode(data["result"]["data"])
+        data = page.send(
+            "Page.captureScreenshot",
+            {"format": "jpeg", "quality": 55, "optimizeForSpeed": True, "fromSurface": True},
+        )
+        if data.get("error"):
+            data = page.send("Page.captureScreenshot", {"format": "jpeg", "quality": 55})
+    payload = (data.get("result") or {}).get("data")
+    if not payload:
+        raise RuntimeError(data.get("error") or "screenshot failed")
+    return base64.b64decode(payload)
 
 
 def current_url(page: Cdp) -> str:
