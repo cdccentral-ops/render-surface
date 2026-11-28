@@ -9,5 +9,8 @@ USER 65532:65532
 ENV CHROME_PATH=/usr/bin/chromium
 ENV CHROME_NO_SANDBOX=1
 ENV TEMP=/tmp
+ENV HOME=/tmp
+ENV XDG_CONFIG_HOME=/tmp
+ENV XDG_CACHE_HOME=/tmp
 EXPOSE 8080
 CMD ["python", "/app/server.py"]

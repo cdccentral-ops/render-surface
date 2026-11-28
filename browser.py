@@ -87,7 +87,12 @@ class Browser:
     def __init__(self) -> None:
         self.port = 0
         self.proc: subprocess.Popen | None = None
-        profile = Path(os.environ.get("TEMP", "/tmp")) / f"render-surface-chrome-{os.getpid()}"
+        # The image user has no home directory. Crashpad aborts Chromium without one.
+        home = os.environ.get("TEMP", "/tmp")
+        os.environ.setdefault("HOME", home)
+        os.environ.setdefault("XDG_CONFIG_HOME", home)
+        os.environ.setdefault("XDG_CACHE_HOME", home)
+        profile = Path(home) / f"render-surface-chrome-{os.getpid()}"
         profile.mkdir(exist_ok=True)
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))

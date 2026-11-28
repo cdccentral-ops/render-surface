@@ -100,7 +100,8 @@ def _chrome() -> browser.Browser | None:
         return None
     try:
         CHROME = browser.Browser()
-    except Exception:
+    except Exception as exc:
+        print(f"chrome start failed: {exc}", flush=True)
         CHROME = None
     return CHROME
 
@@ -123,7 +124,8 @@ def _open_page(session: dict) -> None:
             url = f"http://127.0.0.1:{PORT}/target.html"
         session["page"] = chrome.new_page(url)
         browser.resize(session["page"], session["width"], session["height"], session["dpr"])
-    except Exception:
+    except Exception as exc:
+        print(f"chrome page failed: {exc}", flush=True)
         session["page"] = None
 
 
