@@ -205,7 +205,8 @@ def _apply(session: dict, event: dict) -> dict | None:
         browser.press(page, str(event.get("key") or ""))
         session["log"] = f"Key {event.get('key') or ''}"
         session["seen"] = time.time()
-        return None
+        session["path"] = _public_path(session)
+        return {"path": session["path"]}
     if page and kind == "wheel":
         browser.wheel(page, x, y, float(event.get("deltaY") or 0))
         session["seen"] = time.time()
@@ -214,6 +215,9 @@ def _apply(session: dict, event: dict) -> dict | None:
         browser.pointer(page, kind, x, y)
         if TARGET_ORIGIN:
             session["seen"] = time.time()
+            if kind == "pointerup":
+                session["path"] = _public_path(session)
+                return {"path": session["path"]}
             return None
         session["log"] = browser.page_text(page, "document.getElementById('log').textContent")
         if kind == "pointerup":
@@ -345,6 +349,10 @@ SHELL = """<!DOCTYPE html>
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(Object.assign({ width: box.width, height: box.height, dpr: box.dpr }, body))
       }).then(function (response) { return response.json(); }).then(function (data) {
+        if (data && data.path) {
+          var here = location.pathname + location.search;
+          if (data.path !== here) history.replaceState(null, "", data.path);
+        }
         if (!data || !data.download) return;
         fetch("/api/session/" + session + "/export." + data.download).then(function (file) {
           return file.blob();
@@ -399,12 +407,6 @@ SHELL = """<!DOCTYPE html>
       }
       session = data.id;
       measure();
-      setInterval(function () {
-        fetch("/api/session/" + session + "/url").then(function (response) { return response.json(); }).then(function (data) {
-          var here = location.pathname + location.search;
-          if (data.path && data.path !== here) history.replaceState(null, "", data.path);
-        });
-      }, 1000);
       setInterval(paint, 800);
     }).catch(function () {
       document.getElementById("status").textContent = "The page did not start. Refresh.";
@@ -479,7 +481,7 @@ class Handler(BaseHTTPRequestHandler):
             if not session:
                 self._json(404, {"error": "no session"})
                 return
-            self._json(200, {"path": _public_path(session)})
+            self._json(200, {"path": session.get("path") or "/"})
             return
         if not path.startswith("/api/") and (path in ("/", "/shell.html") or TARGET_ORIGIN):
             body = SHELL.encode()
