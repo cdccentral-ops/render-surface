@@ -173,11 +173,32 @@ def pointer(page: Cdp, kind: str, x: float, y: float) -> None:
     names = {"pointerdown": "mousePressed", "pointerup": "mouseReleased", "pointermove": "mouseMoved"}
     if kind not in names:
         return
+    pressed = kind == "pointerdown"
+    with CDP_LOCK:
+        if pressed:
+            page.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0, "clickCount": 0},
+            )
+        page.send(
+            "Input.dispatchMouseEvent",
+            {
+                "type": names[kind],
+                "x": x,
+                "y": y,
+                "button": "left",
+                "buttons": 1 if pressed else 0,
+                "clickCount": 0 if kind == "pointermove" else 1,
+            },
+        )
+
+
+def wheel(page: Cdp, x: float, y: float, delta_y: float) -> None:
     with CDP_LOCK:
         page.send(
-        "Input.dispatchMouseEvent",
-        {"type": names[kind], "x": x, "y": y, "button": "left", "clickCount": 0 if kind == "pointermove" else 1},
-    )
+            "Input.dispatchMouseEvent",
+            {"type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": delta_y},
+        )
 
 
 def press(page: Cdp, key: str) -> None:

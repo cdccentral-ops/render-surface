@@ -190,8 +190,8 @@ def _xls(session: dict) -> bytes:
 def _apply(session: dict, event: dict) -> dict | None:
     kind = event.get("type") or ""
     if kind == "surface":
-        session["width"] = max(200, min(int(event.get("width") or session["width"]), 1600))
-        session["height"] = max(200, min(int(event.get("height") or session["height"]), 2000))
+        session["width"] = max(200, min(int(event.get("width") or session["width"]), 1920))
+        session["height"] = max(200, min(int(event.get("height") or session["height"]), 1600))
         dpr = float(event.get("dpr") or 1)
         session["dpr"] = 1 if dpr <= 0 else min(dpr, 1)
         session["log"] = f"Surface {session['width']}×{session['height']} @ {session['dpr']:g}x"
@@ -207,7 +207,7 @@ def _apply(session: dict, event: dict) -> dict | None:
         session["seen"] = time.time()
         return None
     if page and kind == "wheel":
-        browser.pointer(page, "pointermove", x, y)
+        browser.wheel(page, x, y, float(event.get("deltaY") or 0))
         session["seen"] = time.time()
         return None
     if page and kind.startswith("pointer"):
@@ -315,22 +315,26 @@ SHELL = """<!DOCTYPE html>
 
     function pictureRect() {
       var bounds = frame.getBoundingClientRect();
-      var scale = Math.min(bounds.width / box.width, bounds.height / box.height);
-      var width = box.width * scale;
-      var height = box.height * scale;
+      var imageWidth = frame.naturalWidth || box.width;
+      var imageHeight = frame.naturalHeight || box.height;
+      var scale = Math.min(bounds.width / imageWidth, bounds.height / imageHeight);
+      var width = imageWidth * scale;
+      var height = imageHeight * scale;
       return {
         left: bounds.left + (bounds.width - width) / 2,
         top: bounds.top + (bounds.height - height) / 2,
         width: width,
-        height: height
+        height: height,
+        imageWidth: imageWidth,
+        imageHeight: imageHeight
       };
     }
 
     function remotePoint(event) {
       var rect = pictureRect();
       var point = event.touches ? event.touches[0] : event;
-      var x = (point.clientX - rect.left) * (box.width / rect.width);
-      var y = (point.clientY - rect.top) * (box.height / rect.height);
+      var x = (point.clientX - rect.left) * (rect.imageWidth / rect.width);
+      var y = (point.clientY - rect.top) * (rect.imageHeight / rect.height);
       return { x: Math.round(x), y: Math.round(y) };
     }
 
