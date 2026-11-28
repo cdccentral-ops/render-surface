@@ -192,8 +192,8 @@ def _apply(session: dict, event: dict) -> dict | None:
     if kind == "surface":
         session["width"] = max(200, min(int(event.get("width") or session["width"]), 1600))
         session["height"] = max(200, min(int(event.get("height") or session["height"]), 2000))
-        dpr = float(event.get("dpr") or session["dpr"])
-        session["dpr"] = dpr if dpr > 0 else 1
+        dpr = float(event.get("dpr") or 1)
+        session["dpr"] = 1 if dpr <= 0 else min(dpr, 1)
         session["log"] = f"Surface {session['width']}×{session['height']} @ {session['dpr']:g}x"
         if session.get("page"):
             browser.resize(session["page"], session["width"], session["height"], session["dpr"])
@@ -309,7 +309,9 @@ SHELL = """<!DOCTYPE html>
     var frame = document.getElementById("frame");
     var pad = document.getElementById("pad");
     var session = "";
-    var box = { width: 390, height: 700, dpr: window.devicePixelRatio || 1 };
+    var box = { width: 390, height: 700, dpr: 1 };
+    var frameToken = 0;
+    var frameBusy = false;
 
     function pictureRect() {
       var bounds = frame.getBoundingClientRect();
@@ -355,9 +357,31 @@ SHELL = """<!DOCTYPE html>
 
     function measure() {
       var rect = surface.getBoundingClientRect();
-      box = { width: Math.round(rect.width), height: Math.round(rect.height), dpr: window.devicePixelRatio || 1 };
+      box = { width: Math.max(200, Math.round(rect.width)), height: Math.max(200, Math.round(rect.height)), dpr: 1 };
       send({ type: "surface" });
-      frame.src = "/api/session/" + session + "/frame?t=" + Date.now();
+      paint();
+    }
+
+    function paint() {
+      if (!session || frameBusy) return;
+      frameBusy = true;
+      var token = ++frameToken;
+      fetch("/api/session/" + session + "/frame?t=" + token).then(function (response) {
+        if (!response.ok) throw new Error("frame");
+        return response.blob();
+      }).then(function (blob) {
+        if (token !== frameToken) return;
+        var next = URL.createObjectURL(blob);
+        var previous = frame.dataset.objectUrl || "";
+        frame.dataset.objectUrl = next;
+        frame.src = next;
+        if (previous) URL.revokeObjectURL(previous);
+        document.getElementById("status").textContent = "";
+      }).catch(function () {
+        document.getElementById("status").textContent = "The picture did not load. Refresh.";
+      }).then(function () {
+        frameBusy = false;
+      });
     }
 
     fetch("/api/session", {
@@ -377,18 +401,24 @@ SHELL = """<!DOCTYPE html>
           if (data.path && data.path !== here) history.replaceState(null, "", data.path);
         });
       }, 1000);
-      setInterval(function () {
-        frame.src = "/api/session/" + session + "/frame?t=" + Date.now();
-      }, 700);
+      setInterval(paint, 800);
     }).catch(function () {
       document.getElementById("status").textContent = "The page did not start. Refresh.";
     });
 
-    ["pointerdown", "pointermove", "pointerup"].forEach(function (type) {
+    ["pointerdown", "pointerup"].forEach(function (type) {
       pad.addEventListener(type, function (event) {
         var point = remotePoint(event);
         send({ type: type, x: point.x, y: point.y, button: event.button });
       });
+    });
+    var lastMove = 0;
+    pad.addEventListener("pointermove", function (event) {
+      var now = Date.now();
+      if (now - lastMove < 80) return;
+      lastMove = now;
+      var point = remotePoint(event);
+      send({ type: "pointermove", x: point.x, y: point.y, button: event.button });
     });
     pad.addEventListener("wheel", function (event) {
       var point = remotePoint(event);
