@@ -208,8 +208,8 @@ def _xls(session: dict) -> bytes:
 def _apply(session: dict, event: dict) -> dict | None:
     kind = event.get("type") or ""
     if kind == "surface":
-        session["width"] = max(200, min(int(event.get("width") or session["width"]), 1280))
-        session["height"] = max(200, min(int(event.get("height") or session["height"]), 800))
+        session["width"] = max(200, min(int(event.get("width") or session["width"]), 2560))
+        session["height"] = max(200, min(int(event.get("height") or session["height"]), 1440))
         dpr = float(event.get("dpr") or 1)
         session["dpr"] = 1 if dpr <= 0 else min(dpr, 1)
         session["log"] = f"Surface {session['width']}×{session['height']} @ {session['dpr']:g}x"
