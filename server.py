@@ -19,10 +19,15 @@ HOST = "0.0.0.0"
 PORT = int(os.environ.get("PORT", "8080"))
 TARGET_ORIGIN = os.environ.get("TARGET_ORIGIN", "").rstrip("/")
 MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "4"))
+# session: one Chromium tab per visit. shared: one picture per page until input.
+MODE = os.environ.get("SURFACE_MODE", "session")
+SHARED_SECONDS = float(os.environ.get("SHARED_FRAME_SECONDS", "2"))
 CHROME: browser.Browser | None = None
 SESSIONS: dict[str, dict] = {}
 LOCK = threading.Lock()
 START = threading.Lock()
+SHARED_LOCK = threading.Lock()
+SHARED: dict = {"page": None, "path": "", "size": (0, 0), "jpeg": b"", "at": 0.0}
 IDLE_SECONDS = 60
 
 
@@ -143,6 +148,40 @@ def _safe_path(value: str) -> str:
     return path[:2000]
 
 
+def _shared_jpeg(path: str, width: int, height: int) -> bytes:
+    """One Chromium page for visitors who have not clicked or scrolled yet."""
+    now = time.time()
+    with SHARED_LOCK:
+        same = SHARED["path"] == path and SHARED["size"] == (width, height)
+        if same and SHARED["jpeg"] and now - float(SHARED["at"]) < SHARED_SECONDS:
+            return bytes(SHARED["jpeg"])
+        chrome = _chrome()
+        if chrome is None:
+            raise RuntimeError("chrome missing")
+        page = SHARED["page"]
+        if page is None:
+            page = chrome.new_page(TARGET_ORIGIN + path)
+            SHARED["page"] = page
+        elif not same:
+            browser.navigate(page, TARGET_ORIGIN + path)
+        if SHARED["size"] != (width, height):
+            browser.resize(page, width, height, 1)
+        jpeg = browser.screenshot(page)
+        SHARED["path"] = path
+        SHARED["size"] = (width, height)
+        SHARED["jpeg"] = jpeg
+        SHARED["at"] = time.time()
+        return jpeg
+
+
+def _promote(session: dict) -> None:
+    """Open a private tab on the first click, wheel, or key."""
+    if MODE != "shared" or session.get("page") or not TARGET_ORIGIN:
+        return
+    log(f"promote path={session.get('path') or '/'}")
+    _open_page(session)
+
+
 def _open_page(session: dict) -> None:
     chrome = _chrome()
     if chrome is None:
@@ -207,6 +246,8 @@ def _xls(session: dict) -> bytes:
 
 def _apply(session: dict, event: dict) -> dict | None:
     kind = event.get("type") or ""
+    if MODE == "shared" and kind in ("pointerdown", "wheel", "key"):
+        _promote(session)
     if kind == "surface":
         session["width"] = max(200, min(int(event.get("width") or session["width"]), 2560))
         session["height"] = max(200, min(int(event.get("height") or session["height"]), 1440))
@@ -526,6 +567,9 @@ class Handler(BaseHTTPRequestHandler):
             if session.get("page"):
                 body = browser.screenshot(session["page"])
                 mime = "image/jpeg"
+            elif MODE == "shared" and TARGET_ORIGIN:
+                body = _shared_jpeg(session.get("path") or "/", session["width"], session["height"])
+                mime = "image/jpeg"
             else:
                 body = _frame(session).encode()
                 mime = "image/svg+xml"
@@ -587,6 +631,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    log(f"surface mode={MODE}")
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.serve_forever()
 

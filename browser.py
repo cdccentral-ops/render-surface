@@ -185,6 +185,12 @@ def chrome_available() -> bool:
     return Path(CHROME).exists()
 
 
+def navigate(page: Cdp, url: str) -> None:
+    with CDP_LOCK:
+        page.send("Page.navigate", {"url": url})
+        time.sleep(0.3)
+
+
 def resize(page: Cdp, width: int, height: int, dpr: float) -> None:
     with CDP_LOCK:
         _resize(page, width, height, dpr)
