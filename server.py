@@ -359,7 +359,7 @@ def _apply(session: dict, event: dict) -> dict | None:
         session["path"] = _public_path(session)
         return {"path": session["path"]}
     if page and kind == "wheel":
-        browser.wheel(page, x, y, float(event.get("deltaY") or 0))
+        browser.wheel(page, x, y, float(event.get("deltaY") or 0), float(event.get("deltaX") or 0))
         session["seen"] = time.time()
         return None
     if page and kind.startswith("pointer"):
@@ -438,15 +438,15 @@ SHELL = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Surface lab</title>
   <style>
-    body { margin: 0; background: #111; color: #e5e7eb; font: 14px/1.4 Segoe UI, sans-serif; }
-    main { height: 100vh; }
-    .device { width: 100vw; height: 100vh; background: #111; box-sizing: border-box; }
-    .surface { position: relative; width: 100%; height: 100%; background: #000; border-radius: 18px; overflow: hidden; touch-action: none; }
-    .surface img { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; user-select: none; }
-    .pad { position: absolute; inset: 0; }
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #111; overscroll-behavior: none; touch-action: none; }
+    body { color: #e5e7eb; font: 14px/1.4 Segoe UI, sans-serif; }
+    main, .device { width: 100%; height: 100%; height: 100dvh; }
+    .surface { position: relative; width: 100%; height: 100%; background: #000; overflow: hidden; touch-action: none; }
+    .surface img { width: 100%; height: 100%; object-fit: fill; display: block; pointer-events: none; user-select: none; }
+    .pad { position: absolute; inset: 0; touch-action: none; }
     #status { position: absolute; left: 16px; top: 16px; z-index: 2; color: #d1d5db; }
   </style>
 </head>
@@ -519,9 +519,18 @@ SHELL = """<!DOCTYPE html>
       });
     }
 
+    function viewSize() {
+      var viewport = window.visualViewport;
+      if (!viewport) return { width: window.innerWidth, height: window.innerHeight };
+      return { width: viewport.width, height: viewport.height };
+    }
+
     function measure() {
-      var rect = surface.getBoundingClientRect();
-      box = { width: Math.max(200, Math.round(rect.width)), height: Math.max(200, Math.round(rect.height)), dpr: 1 };
+      var size = viewSize();
+      document.documentElement.style.height = size.height + "px";
+      document.body.style.height = size.height + "px";
+      window.scrollTo(0, 0);
+      box = { width: Math.max(200, Math.round(size.width)), height: Math.max(200, Math.round(size.height)), dpr: 1 };
       send({ type: "surface" });
       paint();
     }
@@ -570,17 +579,47 @@ SHELL = """<!DOCTYPE html>
 
     ["pointerdown", "pointerup"].forEach(function (type) {
       pad.addEventListener(type, function (event) {
+        if (event.pointerType === "touch") return;
         var point = remotePoint(event);
         send({ type: type, x: point.x, y: point.y, button: event.button });
       });
     });
     var lastMove = 0;
     pad.addEventListener("pointermove", function (event) {
+      if (event.pointerType === "touch") return;
       var now = Date.now();
       if (now - lastMove < 80) return;
       lastMove = now;
       var point = remotePoint(event);
       send({ type: "pointermove", x: point.x, y: point.y, button: event.button });
+    });
+    var finger = null;
+    pad.addEventListener("touchstart", function (event) {
+      var touch = event.changedTouches[0];
+      finger = { x: touch.clientX, y: touch.clientY, moved: false };
+    }, { passive: true });
+    pad.addEventListener("touchmove", function (event) {
+      if (!finger) return;
+      var touch = event.changedTouches[0];
+      var dx = touch.clientX - finger.x;
+      var dy = touch.clientY - finger.y;
+      if (Math.abs(dx) + Math.abs(dy) < 6) return;
+      event.preventDefault();
+      finger.moved = true;
+      finger.x = touch.clientX;
+      finger.y = touch.clientY;
+      var point = remotePoint(event);
+      send({ type: "wheel", x: point.x, y: point.y, deltaX: Math.round(-dx), deltaY: Math.round(-dy) });
+    }, { passive: false });
+    pad.addEventListener("touchend", function (event) {
+      if (!finger) return;
+      var dragged = finger.moved;
+      finger = null;
+      if (dragged) return;
+      var touch = event.changedTouches[0];
+      var point = remotePoint({ touches: [touch] });
+      send({ type: "pointerdown", x: point.x, y: point.y, button: 0 });
+      send({ type: "pointerup", x: point.x, y: point.y, button: 0 });
     });
     pad.addEventListener("wheel", function (event) {
       var point = remotePoint(event);
@@ -591,6 +630,9 @@ SHELL = """<!DOCTYPE html>
       send({ type: "key", key: event.key });
     });
     window.addEventListener("resize", measure);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", measure);
+    }
   </script>
 </body>
 </html>

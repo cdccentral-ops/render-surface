@@ -199,7 +199,7 @@ def resize(page: Cdp, width: int, height: int, dpr: float) -> None:
 def _resize(page: Cdp, width: int, height: int, dpr: float) -> None:
     page.send(
         "Emulation.setDeviceMetricsOverride",
-        {"width": width, "height": height, "deviceScaleFactor": dpr, "mobile": False},
+        {"width": width, "height": height, "deviceScaleFactor": dpr, "mobile": width <= 800},
     )
 
 
@@ -227,11 +227,11 @@ def pointer(page: Cdp, kind: str, x: float, y: float) -> None:
         )
 
 
-def wheel(page: Cdp, x: float, y: float, delta_y: float) -> None:
+def wheel(page: Cdp, x: float, y: float, delta_y: float, delta_x: float = 0) -> None:
     with CDP_LOCK:
         page.send(
             "Input.dispatchMouseEvent",
-            {"type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": delta_y},
+            {"type": "mouseWheel", "x": x, "y": y, "deltaX": delta_x, "deltaY": delta_y},
         )
 
 
