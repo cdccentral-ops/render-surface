@@ -227,12 +227,23 @@ def pointer(page: Cdp, kind: str, x: float, y: float) -> None:
         )
 
 
-def scroll_by(page: Cdp, delta_x: float, delta_y: float) -> None:
+def scroll_by(page: Cdp, x: float, y: float, delta_x: float, delta_y: float) -> None:
+    expression = (
+        "(() => {"
+        f"const dx={delta_x:.1f}, dy={delta_y:.1f}, x={x:.1f}, y={y:.1f};"
+        "let el=document.elementFromPoint(x, y);"
+        "while (el) {"
+        "const s=getComputedStyle(el);"
+        "const yOk=(s.overflowY==='auto'||s.overflowY==='scroll'||s.overflowY==='overlay')&&el.scrollHeight>el.clientHeight+2;"
+        "const xOk=(s.overflowX==='auto'||s.overflowX==='scroll'||s.overflowX==='overlay')&&el.scrollWidth>el.clientWidth+2;"
+        "if (yOk || xOk) { if (yOk) el.scrollTop += dy; if (xOk) el.scrollLeft += dx; return; }"
+        "el=el.parentElement;"
+        "}"
+        "window.scrollBy(dx, dy);"
+        "})()"
+    )
     with CDP_LOCK:
-        page.send(
-            "Runtime.evaluate",
-            {"expression": f"window.scrollBy({delta_x:.1f},{delta_y:.1f})"},
-        )
+        page.send("Runtime.evaluate", {"expression": expression})
 
 
 def wheel(page: Cdp, x: float, y: float, delta_y: float, delta_x: float = 0) -> None:

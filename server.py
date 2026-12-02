@@ -359,7 +359,13 @@ def _apply(session: dict, event: dict) -> dict | None:
         session["path"] = _public_path(session)
         return {"path": session["path"]}
     if page and kind == "scroll":
-        browser.scroll_by(page, float(event.get("deltaX") or 0), float(event.get("deltaY") or 0))
+        browser.scroll_by(
+            page,
+            x,
+            y,
+            float(event.get("deltaX") or 0),
+            float(event.get("deltaY") or 0),
+        )
         session["seen"] = time.time()
         return None
     if page and kind == "wheel":
@@ -449,7 +455,7 @@ SHELL = """<!DOCTYPE html>
     body { color: #e5e7eb; font: 14px/1.4 Segoe UI, sans-serif; }
     main, .device { width: 100%; height: 100%; height: 100dvh; }
     .surface { position: relative; width: 100%; height: 100%; background: #000; overflow: hidden; touch-action: none; }
-    .surface img { width: 100%; height: 100%; object-fit: fill; display: block; pointer-events: none; user-select: none; }
+    .surface img { width: 100%; height: 100%; object-fit: fill; display: block; pointer-events: none; user-select: none; will-change: transform; }
     .pad { position: absolute; inset: 0; touch-action: none; }
     #status { position: absolute; left: 16px; top: 16px; z-index: 2; color: #d1d5db; }
   </style>
@@ -539,8 +545,14 @@ SHELL = """<!DOCTYPE html>
       paint();
     }
 
-    function paint() {
-      if (!session || frameBusy) return;
+    var queuedAck = null;
+    function paint(ack) {
+      if (!session) return;
+      if (!ack && (finger || pan.x || pan.y)) return;
+      if (frameBusy) {
+        if (ack) queuedAck = ack;
+        return;
+      }
       frameBusy = true;
       var token = ++frameToken;
       fetch("/api/session/" + session + "/frame?t=" + token).then(function (response) {
@@ -553,11 +565,21 @@ SHELL = """<!DOCTYPE html>
         frame.dataset.objectUrl = next;
         frame.src = next;
         if (previous) URL.revokeObjectURL(previous);
+        if (ack) {
+          pan.x -= ack.x;
+          pan.y -= ack.y;
+          showPan();
+        }
         document.getElementById("status").textContent = "";
       }).catch(function () {
         document.getElementById("status").textContent = "The picture did not load. Refresh.";
       }).then(function () {
         frameBusy = false;
+        if (queuedAck) {
+          var nextAck = queuedAck;
+          queuedAck = null;
+          paint(nextAck);
+        }
       });
     }
 
@@ -598,15 +620,37 @@ SHELL = """<!DOCTYPE html>
       send({ type: "pointermove", x: point.x, y: point.y, button: event.button });
     });
     var finger = null;
-    var flick = { dx: 0, dy: 0, timer: 0 };
+    var pan = { x: 0, y: 0 };
+    var flick = { dx: 0, dy: 0, timer: 0, busy: false };
+    function showPan() {
+      frame.style.transform = "translate3d(" + pan.x + "px," + pan.y + "px,0)";
+    }
+    function remoteDelta(dx, dy) {
+      var rect = pictureRect();
+      var sx = rect.width ? rect.imageWidth / rect.width : 1;
+      var sy = rect.height ? rect.imageHeight / rect.height : 1;
+      return { x: dx * sx, y: dy * sy, point: remotePoint({ touches: [{ clientX: finger ? finger.x : 0, clientY: finger ? finger.y : 0 }] }) };
+    }
     function flushFlick() {
       flick.timer = 0;
-      if (!flick.dx && !flick.dy) return;
-      var scale = box.width / (frame.naturalWidth || box.width);
-      if (!scale || scale < 0.2) scale = 1;
-      send({ type: "scroll", deltaX: Math.round(-flick.dx / scale * 2.4), deltaY: Math.round(-flick.dy / scale * 2.4) });
+      if (flick.busy || (!flick.dx && !flick.dy)) return;
+      var screenX = flick.dx;
+      var screenY = flick.dy;
       flick.dx = 0;
       flick.dy = 0;
+      flick.busy = true;
+      var moved = remoteDelta(screenX, screenY);
+      fetch("/api/session/" + session + "/input", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "scroll", x: moved.point.x, y: moved.point.y, deltaX: Math.round(-moved.x), deltaY: Math.round(-moved.y), width: box.width, height: box.height, dpr: 1 })
+      }).then(function () {
+        flick.busy = false;
+        paint({ x: screenX, y: screenY });
+        if (flick.dx || flick.dy) flushFlick();
+      }).catch(function () {
+        flick.busy = false;
+      });
     }
     pad.addEventListener("touchstart", function (event) {
       var touch = event.changedTouches[0];
@@ -617,23 +661,27 @@ SHELL = """<!DOCTYPE html>
       var touch = event.changedTouches[0];
       var dx = touch.clientX - finger.x;
       var dy = touch.clientY - finger.y;
-      if (Math.abs(dx) + Math.abs(dy) < 4) return;
+      if (Math.abs(dx) + Math.abs(dy) < 2) return;
       event.preventDefault();
       finger.moved = true;
       finger.x = touch.clientX;
       finger.y = touch.clientY;
+      pan.x += dx;
+      pan.y += dy;
+      showPan();
       flick.dx += dx;
       flick.dy += dy;
-      if (!flick.timer) flick.timer = setTimeout(flushFlick, 32);
+      if (!flick.timer) flick.timer = setTimeout(flushFlick, 40);
     }, { passive: false });
     pad.addEventListener("touchend", function (event) {
       if (!finger) return;
       var dragged = finger.moved;
-      finger = null;
       if (dragged) {
         flushFlick();
+        finger = null;
         return;
       }
+      finger = null;
       var touch = event.changedTouches[0];
       var point = remotePoint({ touches: [touch] });
       send({ type: "pointerdown", x: point.x, y: point.y, button: 0 });
