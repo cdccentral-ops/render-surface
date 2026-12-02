@@ -18,6 +18,12 @@ The container user has no home directory. `HOME`, `XDG_CONFIG_HOME`, and `XDG_CA
 
 `markup` is the fast mode. Lists that the page fills with a script, such as Animation and Co-op, render without those rows.
 
+## Phone shell
+
+The shell is locked to the visible screen (`100dvh`, `overflow: hidden`). It does not use the browser's own scrollbar. A narrow window, 800 CSS pixels or less, asks Chromium for the mobile layout.
+
+A finger drag moves the picture immediately. The same distance is applied to the scrollable element under that point, or to the page if nothing inner scrolls. When the next JPEG arrives, the temporary slide is removed so the new picture lines up. A tap still clicks. Desktop wheel events are unchanged.
+
 Local lab, without the live site:
 
 ```bash
