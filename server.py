@@ -358,6 +358,10 @@ def _apply(session: dict, event: dict) -> dict | None:
         session["seen"] = time.time()
         session["path"] = _public_path(session)
         return {"path": session["path"]}
+    if page and kind == "scroll":
+        browser.scroll_by(page, float(event.get("deltaX") or 0), float(event.get("deltaY") or 0))
+        session["seen"] = time.time()
+        return None
     if page and kind == "wheel":
         browser.wheel(page, x, y, float(event.get("deltaY") or 0), float(event.get("deltaX") or 0))
         session["seen"] = time.time()
@@ -594,6 +598,16 @@ SHELL = """<!DOCTYPE html>
       send({ type: "pointermove", x: point.x, y: point.y, button: event.button });
     });
     var finger = null;
+    var flick = { dx: 0, dy: 0, timer: 0 };
+    function flushFlick() {
+      flick.timer = 0;
+      if (!flick.dx && !flick.dy) return;
+      var scale = box.width / (frame.naturalWidth || box.width);
+      if (!scale || scale < 0.2) scale = 1;
+      send({ type: "scroll", deltaX: Math.round(-flick.dx / scale * 2.4), deltaY: Math.round(-flick.dy / scale * 2.4) });
+      flick.dx = 0;
+      flick.dy = 0;
+    }
     pad.addEventListener("touchstart", function (event) {
       var touch = event.changedTouches[0];
       finger = { x: touch.clientX, y: touch.clientY, moved: false };
@@ -603,19 +617,23 @@ SHELL = """<!DOCTYPE html>
       var touch = event.changedTouches[0];
       var dx = touch.clientX - finger.x;
       var dy = touch.clientY - finger.y;
-      if (Math.abs(dx) + Math.abs(dy) < 6) return;
+      if (Math.abs(dx) + Math.abs(dy) < 4) return;
       event.preventDefault();
       finger.moved = true;
       finger.x = touch.clientX;
       finger.y = touch.clientY;
-      var point = remotePoint(event);
-      send({ type: "wheel", x: point.x, y: point.y, deltaX: Math.round(-dx), deltaY: Math.round(-dy) });
+      flick.dx += dx;
+      flick.dy += dy;
+      if (!flick.timer) flick.timer = setTimeout(flushFlick, 32);
     }, { passive: false });
     pad.addEventListener("touchend", function (event) {
       if (!finger) return;
       var dragged = finger.moved;
       finger = null;
-      if (dragged) return;
+      if (dragged) {
+        flushFlick();
+        return;
+      }
       var touch = event.changedTouches[0];
       var point = remotePoint({ touches: [touch] });
       send({ type: "pointerdown", x: point.x, y: point.y, button: 0 });

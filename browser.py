@@ -227,6 +227,14 @@ def pointer(page: Cdp, kind: str, x: float, y: float) -> None:
         )
 
 
+def scroll_by(page: Cdp, delta_x: float, delta_y: float) -> None:
+    with CDP_LOCK:
+        page.send(
+            "Runtime.evaluate",
+            {"expression": f"window.scrollBy({delta_x:.1f},{delta_y:.1f})"},
+        )
+
+
 def wheel(page: Cdp, x: float, y: float, delta_y: float, delta_x: float = 0) -> None:
     with CDP_LOCK:
         page.send(
