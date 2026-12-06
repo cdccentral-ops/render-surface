@@ -621,35 +621,32 @@ SHELL = """<!DOCTYPE html>
     });
     var finger = null;
     var pan = { x: 0, y: 0 };
-    var flick = { dx: 0, dy: 0, timer: 0, busy: false };
     function showPan() {
       frame.style.transform = "translate3d(" + pan.x + "px," + pan.y + "px,0)";
     }
-    function remoteDelta(dx, dy) {
+    function settlePan() {
+      if (!pan.x && !pan.y) return;
+      var screenX = pan.x;
+      var screenY = pan.y;
       var rect = pictureRect();
       var sx = rect.width ? rect.imageWidth / rect.width : 1;
       var sy = rect.height ? rect.imageHeight / rect.height : 1;
-      return { x: dx * sx, y: dy * sy, point: remotePoint({ touches: [{ clientX: finger ? finger.x : 0, clientY: finger ? finger.y : 0 }] }) };
-    }
-    function flushFlick() {
-      flick.timer = 0;
-      if (flick.busy || (!flick.dx && !flick.dy)) return;
-      var screenX = flick.dx;
-      var screenY = flick.dy;
-      flick.dx = 0;
-      flick.dy = 0;
-      flick.busy = true;
-      var moved = remoteDelta(screenX, screenY);
+      var point = remotePoint({ touches: [{ clientX: finger.x, clientY: finger.y }] });
       fetch("/api/session/" + session + "/input", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type: "scroll", x: moved.point.x, y: moved.point.y, deltaX: Math.round(-moved.x), deltaY: Math.round(-moved.y), width: box.width, height: box.height, dpr: 1 })
+        body: JSON.stringify({
+          type: "scroll",
+          x: point.x,
+          y: point.y,
+          deltaX: Math.round(-screenX * sx),
+          deltaY: Math.round(-screenY * sy),
+          width: box.width,
+          height: box.height,
+          dpr: 1
+        })
       }).then(function () {
-        flick.busy = false;
         paint({ x: screenX, y: screenY });
-        if (flick.dx || flick.dy) flushFlick();
-      }).catch(function () {
-        flick.busy = false;
       });
     }
     pad.addEventListener("touchstart", function (event) {
@@ -669,15 +666,12 @@ SHELL = """<!DOCTYPE html>
       pan.x += dx;
       pan.y += dy;
       showPan();
-      flick.dx += dx;
-      flick.dy += dy;
-      if (!flick.timer) flick.timer = setTimeout(flushFlick, 40);
     }, { passive: false });
     pad.addEventListener("touchend", function (event) {
       if (!finger) return;
       var dragged = finger.moved;
       if (dragged) {
-        flushFlick();
+        settlePan();
         finger = null;
         return;
       }
@@ -687,10 +681,29 @@ SHELL = """<!DOCTYPE html>
       send({ type: "pointerdown", x: point.x, y: point.y, button: 0 });
       send({ type: "pointerup", x: point.x, y: point.y, button: 0 });
     });
+    var wheelBag = { dx: 0, dy: 0, x: 0, y: 0, timer: 0 };
     pad.addEventListener("wheel", function (event) {
-      var point = remotePoint(event);
-      send({ type: "wheel", x: point.x, y: point.y, deltaY: event.deltaY });
       event.preventDefault();
+      var point = remotePoint(event);
+      wheelBag.dx += event.deltaX || 0;
+      wheelBag.dy += event.deltaY || 0;
+      wheelBag.x = point.x;
+      wheelBag.y = point.y;
+      if (wheelBag.timer) return;
+      wheelBag.timer = setTimeout(function () {
+        wheelBag.timer = 0;
+        var dx = Math.round(wheelBag.dx);
+        var dy = Math.round(wheelBag.dy);
+        var x = wheelBag.x;
+        var y = wheelBag.y;
+        wheelBag.dx = 0;
+        wheelBag.dy = 0;
+        fetch("/api/session/" + session + "/input", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ type: "scroll", x: x, y: y, deltaX: dx, deltaY: dy, width: box.width, height: box.height, dpr: 1 })
+        }).then(function () { paint(); });
+      }, 40);
     }, { passive: false });
     window.addEventListener("keydown", function (event) {
       send({ type: "key", key: event.key });
